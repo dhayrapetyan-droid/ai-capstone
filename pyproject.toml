@@ -1,0 +1,64 @@
+[project]
+name = "data-assistant"
+version = "0.1.0"
+description = "Conversational synthetic relational data generation and natural-language querying, powered by Gemini on Vertex AI."
+requires-python = ">=3.12"
+dependencies = [
+    # LLM — mandated SDK
+    "google-genai>=1.0.0",
+    # UI
+    "streamlit>=1.40.0",
+    "plotly>=5.24.0",
+    # Models / config
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.6.0",
+    # SQL parsing: dialect-tolerant DDL parsing AND the SQL-safety AST guard
+    "sqlglot>=25.30.0",
+    # Database
+    "sqlalchemy>=2.0.36",
+    "psycopg[binary,pool]>=3.2.3",
+    # Data generation
+    "pandas>=2.2.3",
+    "numpy>=2.1.0",
+    "faker>=30.0.0",
+    "networkx>=3.4",
+    # Observability
+    "langfuse>=2.53.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-cov>=6.0.0",
+    "testcontainers[postgres]>=4.8.0",
+    "ruff>=0.8.0",
+    "mypy>=1.13.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "slow: full-size generation runs (1000 rows/table)",
+    "integration: requires a real PostgreSQL (testcontainers)",
+    "live: requires real Vertex AI credentials; excluded by default",
+]
+addopts = "-m 'not live and not integration' --strict-markers"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.12"
+plugins = ["pydantic.mypy"]
+ignore_missing_imports = true
