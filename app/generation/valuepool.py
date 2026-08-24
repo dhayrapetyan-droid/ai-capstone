@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from collections.abc import Collection
 
 from pydantic import BaseModel, Field
 
@@ -58,11 +59,22 @@ class PoolRequest(BaseModel):
     user_instruction: str | None = None
 
 
-def collect_pool_requests(plan: GenerationPlan, schema: SchemaModel) -> list[PoolRequest]:
+def collect_pool_requests(
+    plan: GenerationPlan,
+    schema: SchemaModel,
+    *,
+    only_keys: Collection[str] | None = None,
+) -> list[PoolRequest]:
     """Find every column that asked for a Gemini-generated pool.
 
     Columns sharing a ``pool_key`` are requested once and reused.
+
+    ``only_keys`` narrows the result, which an edit needs: re-requesting pools we
+    already hold wastes output tokens, and because the list is truncated at
+    ``MAX_POOLS_PER_REQUEST`` it could push the *new* key off the end and leave
+    the edited column silently without a pool. ``None`` collects everything.
     """
+    wanted = None if only_keys is None else {key.lower() for key in only_keys}
     requests: dict[str, PoolRequest] = {}
 
     for table_plan in plan.tables:
@@ -73,6 +85,8 @@ def collect_pool_requests(plan: GenerationPlan, schema: SchemaModel) -> list[Poo
             if column_plan.strategy is not Strategy.LLM_POOL or not column_plan.pool_key:
                 continue
             if column_plan.pool_key in requests:
+                continue
+            if wanted is not None and column_plan.pool_key.lower() not in wanted:
                 continue
             column = table.column(column_plan.column)
             requests[column_plan.pool_key] = PoolRequest(
@@ -152,16 +166,20 @@ def generate_value_pools(
     settings: Settings | None = None,
     tracer: Tracer | None = None,
     use_cache: bool = True,
+    only_keys: Collection[str] | None = None,
 ) -> dict[str, list[str]]:
     """Produce the value pools the plan asked for.
 
     Returns an empty mapping when there is nothing to generate, or when Gemini is
     unavailable — the generator then falls back to Faker for those columns.
+
+    ``only_keys`` restricts the request to specific pool keys; see
+    :func:`collect_pool_requests`.
     """
     settings = settings or get_settings()
     tracer = tracer or get_tracer()
 
-    requests = collect_pool_requests(plan, schema)
+    requests = collect_pool_requests(plan, schema, only_keys=only_keys)
     if not requests:
         return {}
 

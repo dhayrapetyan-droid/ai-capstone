@@ -12,6 +12,7 @@ together, and it cleans up after itself if either half fails.
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import pandas as pd
@@ -25,6 +26,7 @@ from app.db.metadata_repo import MetadataRepository, new_run_id
 from app.db.reader import DatasetReader
 from app.db.writer import DatasetWriter
 from app.errors import DatabaseError
+from app.generation.editor import EditOutcome
 from app.generation.pipeline import GenerationOutcome
 from app.models.dataset import (
     ColumnMeta,
@@ -288,6 +290,58 @@ class DatasetService:
             duration_ms=load.duration_ms,
             readonly_granted=load.readonly_granted,
         )
+
+    def record_edit_runs(
+        self,
+        dataset_id: str,
+        edits: Sequence[tuple[str, EditOutcome]],
+    ) -> None:
+        """Record the refinements that produced this dataset, oldest first.
+
+        A refined dataset is saved as a *new* dataset — ``persist`` always mints a
+        fresh schema — so the refinement history is what connects it back to what
+        it came from. Each row stores the instruction, the structured edit plan,
+        and the seed and revision, which together make the edit replayable.
+
+        History is useful, not essential: ``record_run`` already swallows its own
+        failures, so a missing metadata table cannot break a successful save.
+        """
+        for instruction, edit in edits:
+            self.repository.record_run(
+                GenerationRun(
+                    run_id=new_run_id(),
+                    dataset_id=dataset_id,
+                    kind=RunKind.EDIT,
+                    request={
+                        "instruction": instruction,
+                        "seed": edit.seed,
+                        "revision": edit.revision,
+                        "edit_plan": edit.planning.edit.model_dump(mode="json"),
+                        "changed": edit.changed,
+                        "recomputed": edit.recomputed,
+                        "rows_changed": edit.rows_changed,
+                        "rejections": [r.model_dump(mode="json") for r in edit.rejections],
+                        "unexpressed": [u.model_dump(mode="json") for u in edit.unexpressed],
+                        "offline_mode": edit.planning.used_fallback,
+                    },
+                    # The *resulting* generation plan, so this column holds the
+                    # same shape as it does for a GENERATE run and the existing
+                    # plan viewer renders it unchanged.
+                    plan=edit.plan.model_dump(mode="json"),
+                    validation={
+                        "violation_count": edit.report.count,
+                        "summary": edit.report.summary(),
+                        "repair_passes": edit.repair_passes,
+                        "repair_actions": edit.repair_actions,
+                    },
+                    model=edit.planning.model,
+                    token_usage=(
+                        edit.planning.usage.as_metadata() if edit.planning.usage else None
+                    ),
+                    latency_ms=edit.duration_ms,
+                    status="ok" if edit.is_valid else "validation_failed",
+                )
+            )
 
     # ---------------------------------------------------------------- read --
 

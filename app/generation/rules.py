@@ -77,6 +77,42 @@ def _validate_ast(tree: ast.AST) -> None:
             raise UnsafeExpressionError("only numeric literals are allowed")
 
 
+def expression_references(expression: str) -> tuple[set[str], set[tuple[str, str]]]:
+    """What an expression reads: ``(local columns, (parent_table, parent_column))``.
+
+    Exists for the editor, which has to decide whether a derived column needs
+    recomputing after some other column changed. It answers that by parsing,
+    never by matching substrings: ``price`` appears inside ``unit_price``, and a
+    substring check would recompute columns that read neither.
+
+    Parsing and validation are the same ones :func:`compute_expression` uses, so
+    an expression this function skips is exactly an expression that would have
+    been skipped at generation time. Names are lowercased to match the rest of
+    the codebase's case-insensitive identifier handling.
+    """
+    if not expression:
+        return set(), set()
+    try:
+        tree = ast.parse(expression, mode="eval")
+        _validate_ast(tree)
+    except (SyntaxError, UnsafeExpressionError):
+        return set(), set()
+
+    local: set[str] = set()
+    parents: set[tuple[str, str]] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name):
+                parents.add((node.value.id.lower(), node.attr.lower()))
+        elif isinstance(node, ast.Name):
+            local.add(node.id.lower())
+
+    # `menu` in `menu.price` parses as a Name inside the Attribute, so drop any
+    # local name that is really the table half of a parent reference.
+    local -= {table for table, _ in parents}
+    return local, parents
+
+
 def _numeric(series: pd.Series) -> pd.Series:
     return pd.to_numeric(series, errors="coerce")
 

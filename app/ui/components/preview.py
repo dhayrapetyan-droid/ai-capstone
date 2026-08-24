@@ -69,6 +69,25 @@ def render_outcome(outcome: GenerationOutcome, meta: DatasetMeta | None = None) 
     _render_table_preview(outcome, settings.preview_row_limit, meta)
 
 
+def render_preview_placeholder() -> None:
+    """The preview area, before there is anything to preview.
+
+    Lives next to ``render_outcome`` so the two versions of "Data preview" cannot
+    drift apart. The point is that a cold page shows the whole flow: the preview
+    is visibly part of it, waiting for data, rather than absent.
+    """
+    settings = get_settings()
+
+    st.subheader("Data preview")
+    with st.container(border=True):
+        st.markdown(":material/table_view: **Generated tables appear here.**")
+        st.caption(
+            f"Every table, row by row — capped at the first {settings.preview_row_limit} "
+            "rows for speed — plus a CSV per table and a ZIP of the whole dataset, "
+            "downloadable before anything is saved."
+        )
+
+
 def _render_table_preview(
     outcome: GenerationOutcome, limit: int, meta: DatasetMeta | None
 ) -> None:

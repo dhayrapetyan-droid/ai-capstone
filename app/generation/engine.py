@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -58,6 +59,190 @@ def set_column(frame: pd.DataFrame, name: str, values) -> None:  # noqa: ANN001
     dtype keeps generated values exactly as produced.
     """
     frame[name] = pd.Series(list(values), index=frame.index, dtype=object)
+
+
+# --------------------------------------------------------------------------- #
+# Public helpers
+# --------------------------------------------------------------------------- #
+# These four were methods on the generator until the editor needed them. They
+# take their randomness as an argument rather than reading a generator's shared
+# stream, which is what lets an edit re-run one of them against one column
+# without disturbing anything else. The generator's methods now delegate here, so
+# there is exactly one implementation of each rule.
+
+
+def sample_parent_keys(
+    parent_keys: np.ndarray,
+    n: int,
+    *,
+    rng: np.random.Generator,
+    kind: FanoutKind = FanoutKind.UNIFORM,
+    cover_all: bool = False,
+    unique: bool = False,
+) -> np.ndarray:
+    """Draw ``n`` values from a parent's key pool with the requested shape.
+
+    Every value comes from ``parent_keys``, so a child's foreign key cannot
+    dangle: referential integrity holds by construction rather than being
+    checked afterwards.
+    """
+    if len(parent_keys) == 0:
+        return np.array([], dtype=object)
+
+    if unique:
+        # A one-to-one relationship: never reuse a parent key.
+        take = min(n, len(parent_keys))
+        chosen = rng.choice(parent_keys, size=take, replace=False)
+        if take < n:
+            # Reconciliation should have prevented this; pad defensively.
+            extra = rng.choice(parent_keys, size=n - take, replace=True)
+            chosen = np.concatenate([chosen, extra])
+        return chosen
+
+    match kind:
+        case FanoutKind.ZIPF:
+            # A few parents dominate, which is what makes "top N by count"
+            # questions produce an interesting answer.
+            ranks = np.arange(1, len(parent_keys) + 1)
+            weights = 1.0 / ranks**1.2
+            weights /= weights.sum()
+            shuffled = rng.permutation(parent_keys)
+            indices = rng.choice(len(shuffled), size=n, p=weights)
+            values = shuffled[indices]
+
+        case FanoutKind.NORMAL:
+            centre = rng.normal(len(parent_keys) / 2, max(len(parent_keys) / 6, 1), size=n)
+            indices = np.clip(centre.astype(int), 0, len(parent_keys) - 1)
+            values = parent_keys[indices]
+
+        case _:
+            indices = rng.integers(0, len(parent_keys), size=n)
+            values = parent_keys[indices]
+
+    if cover_all and n >= len(parent_keys):
+        # Guarantee every parent is referenced at least once.
+        values = values.copy()
+        positions = rng.choice(n, size=len(parent_keys), replace=False)
+        values[positions] = parent_keys
+
+    return values
+
+
+def apply_templates(
+    frame: pd.DataFrame,
+    table: Table,
+    table_plan: TableGenerationPlan,
+    *,
+    only: Collection[str] | None = None,
+) -> list[str]:
+    """Fill columns composed from their siblings, e.g. an email from a name.
+
+    ``only`` restricts the work to named columns, which is what an edit needs: if
+    a template reads a column that just changed it has to be re-rendered, and the
+    templates that read nothing relevant must be left exactly as they are.
+
+    Returns the columns it wrote.
+    """
+    wanted = None if only is None else {name.lower() for name in only}
+    written: list[str] = []
+
+    for column_plan in table_plan.columns:
+        if column_plan.strategy is not Strategy.TEMPLATE or not column_plan.template:
+            continue
+        if wanted is not None and column_plan.column.lower() not in wanted:
+            continue
+        column = table.column(column_plan.column)
+        if column is None:
+            continue
+
+        limit = column.type.max_text_length()
+        values: list[str] = []
+        for position in range(len(frame)):
+            row = {name: frame.at[frame.index[position], name] for name in frame.columns}
+            try:
+                rendered = column_plan.template.format(**row)
+            except (KeyError, IndexError, ValueError):
+                rendered = ""
+            if column_plan.unique:
+                rendered = f"{rendered}{position}"
+            values.append(rendered[:limit] if limit else rendered)
+        set_column(frame, column_plan.column, values)
+        written.append(column_plan.column)
+
+    return written
+
+
+def disambiguate(frame: pd.DataFrame, column: Column, index: pd.Index) -> None:
+    """Replace duplicate values with fresh ones that cannot collide."""
+    taken = set(frame[column.name].dropna().tolist())
+    limit = column.type.max_text_length()
+    replacements: list[Any] = []
+
+    if column.type.base.is_integer:
+        numeric = pd.to_numeric(frame[column.name], errors="coerce")
+        candidate = int(numeric.max()) + 1 if numeric.notna().any() else 1
+        for _ in index:
+            while candidate in taken:
+                candidate += 1
+            taken.add(candidate)
+            replacements.append(candidate)
+            candidate += 1
+    else:
+        for position, row in enumerate(index):
+            base = frame.at[row, column.name]
+            base = "" if base is None else str(base)
+            suffix = position
+            candidate = f"{base}{suffix}"
+            if limit and len(candidate) > limit:
+                keep = max(limit - len(str(suffix)), 0)
+                candidate = f"{base[:keep]}{suffix}"
+            while candidate in taken:
+                suffix += 1
+                candidate = f"{base}{suffix}"
+                if limit and len(candidate) > limit:
+                    keep = max(limit - len(str(suffix)), 0)
+                    candidate = f"{base[:keep]}{suffix}"
+            taken.add(candidate)
+            replacements.append(candidate)
+
+    frame.loc[index, column.name] = replacements
+
+
+def make_column_unique(frame: pd.DataFrame, column: Column) -> None:
+    series = frame[column.name]
+    duplicated = series.duplicated() & series.notna()
+    if duplicated.any():
+        disambiguate(frame, column, frame.index[duplicated])
+
+
+def enforce_uniqueness(
+    frame: pd.DataFrame, table: Table, table_plan: TableGenerationPlan
+) -> None:
+    """Guarantee single-column and multi-column uniqueness before validation."""
+    for column in table.columns:
+        if not (column.is_unique or column.is_primary_key):
+            continue
+        if column.name not in frame.columns:
+            continue
+        make_column_unique(frame, column)
+
+    groups = [list(table.primary_key)] if len(table.primary_key) > 1 else []
+    groups.extend(table.unique_constraints)
+    groups.extend(g for g in table_plan.inferred_unique if all(c in frame.columns for c in g))
+
+    for group in groups:
+        if not group or not all(c in frame.columns for c in group):
+            continue
+        duplicated = frame.duplicated(subset=group)
+        if not duplicated.any():
+            continue
+        # Disambiguate on the group's last column, which is the least likely to
+        # be a foreign key we would break by changing.
+        last = group[-1]
+        column = table.column(last)
+        if column is None or table.foreign_key_for(last):
+            continue
+        disambiguate(frame, column, frame.index[duplicated])
 
 
 @dataclass(slots=True)
@@ -200,49 +385,9 @@ class _Generator:
         cover_all: bool,
         unique: bool,
     ) -> np.ndarray:
-        """Draw ``n`` values from a parent's key pool with the requested shape."""
-        if len(parent_keys) == 0:
-            return np.array([], dtype=object)
-
-        if unique:
-            # A one-to-one relationship: never reuse a parent key.
-            take = min(n, len(parent_keys))
-            chosen = self.rng.choice(parent_keys, size=take, replace=False)
-            if take < n:
-                # Reconciliation should have prevented this; pad defensively.
-                extra = self.rng.choice(parent_keys, size=n - take, replace=True)
-                chosen = np.concatenate([chosen, extra])
-            return chosen
-
-        match kind:
-            case FanoutKind.ZIPF:
-                # A few parents dominate, which is what makes "top N by count"
-                # questions produce an interesting answer.
-                ranks = np.arange(1, len(parent_keys) + 1)
-                weights = 1.0 / ranks**1.2
-                weights /= weights.sum()
-                shuffled = self.rng.permutation(parent_keys)
-                indices = self.rng.choice(len(shuffled), size=n, p=weights)
-                values = shuffled[indices]
-
-            case FanoutKind.NORMAL:
-                centre = self.rng.normal(
-                    len(parent_keys) / 2, max(len(parent_keys) / 6, 1), size=n
-                )
-                indices = np.clip(centre.astype(int), 0, len(parent_keys) - 1)
-                values = parent_keys[indices]
-
-            case _:
-                indices = self.rng.integers(0, len(parent_keys), size=n)
-                values = parent_keys[indices]
-
-        if cover_all and n >= len(parent_keys):
-            # Guarantee every parent is referenced at least once.
-            values = values.copy()
-            positions = self.rng.choice(n, size=len(parent_keys), replace=False)
-            values[positions] = parent_keys
-
-        return values
+        return sample_parent_keys(
+            parent_keys, n, rng=self.rng, kind=kind, cover_all=cover_all, unique=unique
+        )
 
     def _generate_foreign_keys(
         self, table: Table, table_plan: TableGenerationPlan, n: int
@@ -380,26 +525,7 @@ class _Generator:
     def _apply_templates(
         self, frame: pd.DataFrame, table: Table, table_plan: TableGenerationPlan
     ) -> None:
-        """Fill columns composed from their siblings, e.g. an email from a name."""
-        for column_plan in table_plan.columns:
-            if column_plan.strategy is not Strategy.TEMPLATE or not column_plan.template:
-                continue
-            column = table.column(column_plan.column)
-            if column is None:
-                continue
-
-            limit = column.type.max_text_length()
-            values: list[str] = []
-            for position in range(len(frame)):
-                row = {name: frame.at[frame.index[position], name] for name in frame.columns}
-                try:
-                    rendered = column_plan.template.format(**row)
-                except (KeyError, IndexError, ValueError):
-                    rendered = ""
-                if column_plan.unique:
-                    rendered = f"{rendered}{position}"
-                values.append(rendered[:limit] if limit else rendered)
-            set_column(frame, column_plan.column, values)
+        apply_templates(frame, table, table_plan)
 
     def _apply_null_masks(
         self, frame: pd.DataFrame, table: Table, table_plan: TableGenerationPlan
@@ -425,72 +551,7 @@ class _Generator:
     def _enforce_uniqueness(
         self, frame: pd.DataFrame, table: Table, table_plan: TableGenerationPlan
     ) -> None:
-        """Guarantee single-column and multi-column uniqueness before validation."""
-        for column in table.columns:
-            if not (column.is_unique or column.is_primary_key):
-                continue
-            if column.name not in frame.columns:
-                continue
-            self._make_column_unique(frame, column)
-
-        groups = [list(table.primary_key)] if len(table.primary_key) > 1 else []
-        groups.extend(table.unique_constraints)
-        groups.extend(g for g in table_plan.inferred_unique if all(c in frame.columns for c in g))
-
-        for group in groups:
-            if not group or not all(c in frame.columns for c in group):
-                continue
-            duplicated = frame.duplicated(subset=group)
-            if not duplicated.any():
-                continue
-            # Disambiguate on the group's last column, which is the least likely
-            # to be a foreign key we would break by changing.
-            last = group[-1]
-            column = table.column(last)
-            if column is None or table.foreign_key_for(last):
-                continue
-            self._disambiguate(frame, column, frame.index[duplicated])
-
-    def _make_column_unique(self, frame: pd.DataFrame, column: Column) -> None:
-        series = frame[column.name]
-        duplicated = series.duplicated() & series.notna()
-        if duplicated.any():
-            self._disambiguate(frame, column, frame.index[duplicated])
-
-    def _disambiguate(self, frame: pd.DataFrame, column: Column, index: pd.Index) -> None:
-        """Replace duplicate values with fresh ones that cannot collide."""
-        taken = set(frame[column.name].dropna().tolist())
-        limit = column.type.max_text_length()
-        replacements: list[Any] = []
-
-        if column.type.base.is_integer:
-            numeric = pd.to_numeric(frame[column.name], errors="coerce")
-            candidate = int(numeric.max()) + 1 if numeric.notna().any() else 1
-            for _ in index:
-                while candidate in taken:
-                    candidate += 1
-                taken.add(candidate)
-                replacements.append(candidate)
-                candidate += 1
-        else:
-            for position, row in enumerate(index):
-                base = frame.at[row, column.name]
-                base = "" if base is None else str(base)
-                suffix = position
-                candidate = f"{base}{suffix}"
-                if limit and len(candidate) > limit:
-                    keep = max(limit - len(str(suffix)), 0)
-                    candidate = f"{base[:keep]}{suffix}"
-                while candidate in taken:
-                    suffix += 1
-                    candidate = f"{base}{suffix}"
-                    if limit and len(candidate) > limit:
-                        keep = max(limit - len(str(suffix)), 0)
-                        candidate = f"{base[:keep]}{suffix}"
-                taken.add(candidate)
-                replacements.append(candidate)
-
-        frame.loc[index, column.name] = replacements
+        enforce_uniqueness(frame, table, table_plan)
 
     # ------------------------------------------------------------ post-passes --
 

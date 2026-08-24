@@ -137,17 +137,17 @@ rather than guessing.
 
 ```
 app/
-  models/       Pydantic models — schema, generation plan, edit plan, viz spec
+  models/       Pydantic models — schema, generation plan, edit plan
   ddlparse/     sqlglot -> SchemaModel -> dependency graph -> normalized PostgreSQL
   llm/          The only module that imports google.genai; Protocol-typed and mockable
   generation/   Planner, value providers, generator, validator, repair, editor
   db/           Engines, dataset registry, bulk loader, CSV/ZIP export
-  chat/         Function-calling agent, SQL safety guard, Plotly spec renderer
+  chat/         Function-calling agent and SQL safety guard (M7, not yet built)
   obs/          Langfuse facade with a no-op fallback
   ui/           Streamlit pages and components
 ddls/           Sample schemas (also test fixtures)
 tests/          Unit, generator-integration, database, and live-API tests
-scripts/        Database bootstrap and demo seeding
+scripts/        Database bootstrap
 ```
 
 ---
@@ -161,8 +161,8 @@ scripts/        Database bootstrap and demo seeding
 | M2 | Gemini structured `GenerationPlan` | ✅ done |
 | M3 | Constraint-aware generator, validation, repair | ✅ done |
 | M4 | Persistence, CSV/ZIP export | ✅ done |
-| M5 | Streamlit Data Generation UI | planned |
-| M6 | Natural-language table editing | planned |
+| M5 | Streamlit Data Generation UI | ✅ done |
+| M6 | Natural-language table editing | ✅ done |
 | M7 | Talk-to-your-data: function calling, safe SQL | planned |
 | M8 | Streaming answers, tables, charts | planned |
 | M9 | Langfuse backend, full test suite, polish | planned |
@@ -170,8 +170,14 @@ scripts/        Database bootstrap and demo seeding
 Today the Data Generation page parses an uploaded schema, shows its tables, types, constraints,
 relationships, generation order, and normalized PostgreSQL DDL, builds the **generation plan** —
 including an audit trail of every place the schema overrode the model — executes it, validates the
-result, previews every table, **exports CSV/ZIP, and saves the dataset to PostgreSQL**. The Talk to
-your data page lists saved datasets and previews them; asking questions arrives in M7.
+result, previews every table, **refines that data from a plain-English instruction**, exports
+CSV/ZIP, and saves the dataset to PostgreSQL. The Talk to your data page lists saved datasets and
+previews them; asking questions arrives in M7.
+
+The whole flow is visible on a cold page: Generate, Data preview, Refine and Save all render before
+anything is uploaded, with their actions disabled and a tooltip explaining what is missing. A
+*missing capability* — no Vertex credentials, no database — is never a disabled button; it raises and
+the error boundary shows the reason. That is what keeps an offline demo fully clickable.
 
 ### How a dataset is stored
 
@@ -212,6 +218,53 @@ model to try again. Violations that survive are reported, not hidden.
 The strongest evidence is in `tests/integration/`: generated data is loaded into a real PostgreSQL
 and **all constraints are added afterwards**, so the database itself rejects the load if anything is
 wrong. Those tests also assert that `Orders.total_amount` equals the sum of its line items in SQL.
+
+### Refining data in plain English
+
+Once a dataset exists, **Refine this data** takes an instruction like *"raise menu prices by about
+30%"* or *"mark every order placed in December as cancelled"* and changes the rows that are already
+there. It does not regenerate the dataset, and it is the same division of labour one layer down:
+Gemini returns a typed **edit plan** — never rows, never SQL, never an expression — and deterministic
+code decides whether each operation is legal, applies it, and re-validates everything.
+
+An edit is a **typed diff against the stored generation plan**. Every operation writes exactly one
+field group that already exists on a column plan, so once the diff is applied the whole plan goes
+back through the same reconciler the generator uses. Ask for ratings from 1 to 10 and you get 1 to 5,
+with the override recorded — the edit vocabulary cannot express anything the reconciler does not
+already know how to clamp.
+
+**Some columns are refused, with a reason and a way forward.** A primary key children already point
+at, a foreign key whose values must stay a subset of its parent's, a rollup that *is* the sum of its
+children. Asking to edit `orders.total_amount` is answered with *"it is the SUM of
+`order_items.subtotal`; edit that instead and this column is recomputed for you"* — which is exactly
+what happens. Refusals are reported next to what did apply, because partial success is the normal
+case.
+
+**Untouched data comes back byte-identical.** That is the whole difference between editing and
+regenerating, and it takes two things. The generator draws every table from one shared random stream,
+so a naive re-run would shift every column produced after the one you changed; the editor instead
+gives each column its own stream keyed on `(seed, table, column, revision)`. Because the key is
+content rather than draw order, editing `menu.price` cannot perturb `customers.email` — and applying
+two edits in either order produces the same data. Bumping `revision` re-rolls the same column
+differently, which is what makes *"no, generate that differently"* work.
+
+**Everything downstream is recomputed, and nothing else is.** Editing `menu.price` in the restaurant
+schema moves `order_items.subtotal` (derived across a foreign key) and then `orders.total_amount` (a
+rollup of those subtotals), in dependency order, so the arithmetic still reconciles in SQL.
+Reachability is read off the dependency graph and the plan's own rules, and derived expressions are
+matched by parsing them — `price` occurs inside `unit_price`, and a substring test would recompute
+columns that read neither.
+
+Row filters are a closed set of eight operators over literal values, same table only: no joins, no
+OR, no computed comparisons, and therefore no parser and no SQL surface. Filtering *by* a key is
+allowed — reading a key to select rows is safe — while only the column being changed is restricted.
+Anything the vocabulary cannot say, including changing how many rows a table has, is reported rather
+than approximated.
+
+Each round applies to the result of the last, **Undo** restores the previous version, and saving
+refined data creates a *new* dataset with every refinement recorded against it — so the original
+stays queryable and PostgreSQL re-proves the edited data by applying every constraint after the bulk
+load.
 
 ### Offline mode
 
